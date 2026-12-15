@@ -11,8 +11,8 @@ import {
 import { useIsPageWaiting } from '@/sync/global-blocking-requests';
 import { createFirstVisibleSessionPerformanceTracker } from '@/sync/session-load-performance';
 import { holdPendingSynthetic } from '../lib/holdPendingSynthetic';
-import { leadConversation, leadPublications, mayHaveReplyBlock } from '@/lib/leadConversation';
-import { renderedPage } from '@/lib/opencode/tools';
+import { leadConversation, leadPublications, mayHaveReplyBlock, withLeadStream } from '@/lib/leadConversation';
+import { compareLeadStream } from './leadStream';
 import { useOnDemandValue } from '@/hooks/useOnDemandComponent';
 import { loadProgramCheck, replyBlockFences } from '../uiBlocks/taggedBlocks';
 import { useGuestsStore } from '@/lib/guests/store';
@@ -33,13 +33,11 @@ const loadBlocks = async () => {
     };
 };
 const keepPages = () => undefined;
-const drawsContent = (part: Part) => mayHaveReplyBlock(part) || (part.type === 'tool' && renderedPage(part.tool, part.state) !== null);
-const sameContent = (previous: Record<string, Part[]>, next: Record<string, Part[]>) => {
-    const id = Object.keys(next)[0];
-    const before = previous[id].filter(drawsContent);
-    const after = next[id].filter(drawsContent);
-    return before.length === after.length && before.every((part, index) => part === after[index]);
-};
+function useLeadBlocks(needed: boolean) {
+    const reader = useOnDemandValue(needed, loadBlocks, keepPages);
+    const guests = useGuestsStore((state) => needed ? state.guests : undefined);
+    return React.useMemo(() => guests ? reader?.(guests) : undefined, [guests, reader]);
+}
 
 export const useColumnMessages = ({
     active,
@@ -83,19 +81,23 @@ export const useColumnMessages = ({
     const live = useSessionSelector(conversation ? currentSessionId : null, effectiveSessionDirectory, selectPublished);
     const published = useGlobalSessionsStore((state) => live === undefined && conversation && currentSessionId
         ? leadPublications(state.entityById.get(currentSessionId)?.metadata) : live ?? undefined);
-    const ids = React.useMemo(() => conversation && suspendedMessageId ? [suspendedMessageId] : [], [conversation, suspendedMessageId]);
-    const streaming = useSessionPartsForMessages(ids, effectiveSessionDirectory, sameContent);
-    const records = React.useMemo(() => {
-        const parts = streaming[ids[0]];
-        if (!parts?.length) return allMessages;
-        return allMessages.map((record) => record.info.id === ids[0] ? { ...record, parts } : record);
-    }, [allMessages, ids, streaming]);
-    const needsBlocks = React.useMemo(() => conversation && records.some((record) =>
-        record.info.role === 'assistant' && record.parts.some(mayHaveReplyBlock)), [conversation, records]);
-    const reader = useOnDemandValue(needsBlocks, loadBlocks, keepPages);
-    const guests = useGuestsStore((state) => needsBlocks ? state.guests : undefined);
-    const blocks = React.useMemo(() => guests ? reader?.(guests) : undefined, [guests, reader]);
-    const projection = React.useMemo(() => conversation ? leadConversation(records, published, blocks) : null, [conversation, records, published, blocks]);
+    const historyBlocks = React.useMemo(() => conversation && allMessages.some((record) =>
+        record.info.role === 'assistant' && record.info.id !== suspendedMessageId && record.parts.some(mayHaveReplyBlock)),
+    [conversation, allMessages, suspendedMessageId]);
+    const streamId = conversation && active ? suspendedMessageId : null;
+    const historyReader = useLeadBlocks(historyBlocks);
+    const base = React.useMemo(() => conversation ? leadConversation(allMessages, published, historyReader, streamId) : null,
+        [conversation, allMessages, published, historyReader, streamId]);
+    const background = base?.stream?.background;
+    const full = base?.stream?.full;
+    const source = React.useMemo(() => streamId && background !== undefined
+        ? { ids: [streamId], compare: full ? undefined : compareLeadStream(streamId, background) } : { ids: [] }, [streamId, background, full]);
+    const streaming = useSessionPartsForMessages(source.ids, effectiveSessionDirectory, source.compare);
+    const parts = streamId ? streaming[streamId] : undefined;
+    const needsBlocks = React.useMemo(() => !!background && !!parts?.some(mayHaveReplyBlock), [background, parts]);
+    const streamReader = useLeadBlocks(needsBlocks && !historyBlocks);
+    const blocks = historyReader ?? streamReader;
+    const projection = React.useMemo(() => base && parts ? withLeadStream(base, parts, blocks) : base, [base, parts, blocks]);
     const sessionMessages = projection?.messages ?? allMessages;
     const sessionMessageLoadState = useSessionMessageLoadState(
         currentSessionId ?? '',

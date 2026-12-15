@@ -46,7 +46,12 @@ function streamingStartsUiProgram(source: string): boolean {
 
 function lineOf(starts: number[], offset: number): number {
   let line = 0;
-  while (line + 1 < starts.length && starts[line + 1] <= offset) line += 1;
+  let end = starts.length;
+  while (line + 1 < end) {
+    const mid = Math.floor((line + end) / 2);
+    if (starts[mid] <= offset) line = mid;
+    else end = mid;
+  }
   return line;
 }
 
@@ -90,6 +95,10 @@ function recovers(node: Code, topLevel: boolean, marker: string, lastLine: strin
 
 export function fenceUiBlocks(text: string): string {
   if (!text.includes('openui') && !UI_PROGRAM.test(text)) return text;
+  if (!text.includes(OPEN_TAG) && !/[`~][ \t]*openui(?:\s|$)/.test(text)) {
+    const bare = BARE_OPENER.exec(text);
+    if (!bare || !text.includes('Stack', bare.index)) return text;
+  }
   const lines = text.split('\n');
   const { insideCode, openers } = fenceOpeners(text, lines);
   const out: string[] = [];
